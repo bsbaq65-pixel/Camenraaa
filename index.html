@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>AR Hand Tracker</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; }
+  #container { position: relative; width: 100vw; height: 100vh; }
+  video {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+  }
+  canvas {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    transform: scaleX(-1);
+  }
+  #fps {
+    position: absolute; top: 12px; left: 12px;
+    color: #0f0; font-size: 14px; font-weight: bold;
+    text-shadow: 0 0 8px #0f0; z-index: 10;
+    pointer-events: none;
+  }
+  #label {
+    position: absolute; top: 30px; left: 12px;
+    color: #0f0; font-size: 12px;
+    text-shadow: 0 0 6px #0f0; z-index: 10;
+    pointer-events: none;
+  }
+  #controls {
+    position: absolute; bottom: 20px; left: 50%;
+    transform: translateX(-50%);
+    display: flex; gap: 8px; z-index: 20;
+  }
+  button {
+    background: rgba(0,0,0,0.8); border: 1px solid #0f0; color: #0f0;
+    padding: 12px 18px; font-family: 'Courier New'; font-size: 13px;
+    cursor: pointer; letter-spacing: 1px;
+  }
+  button:active { background: #0f0; color: #000; }
+  #status {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    color: #0f0; font-size: 14px; text-align: center;
+    text-shadow: 0 0 10px #0f0; z-index: 10;
+    pointer-events: none;
+  }
+  .dot { display: inline-block; animation: blink 1s infinite; }
+  @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0} }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="fps">FPS: --</div>
+  <div id="label">ROTATING CUBE</div>
+  <div id="status">⟳ Загрузка<span class="dot">...</span></div>
+  <div id="controls">
+    <button onclick="switchCam('user')">📱 ФРОНТ</button>
+    <button onclick="switchCam('environment')">📷 ЗАДНЯЯ</button>
+  </div>
+</div>
+
+<!-- MediaPipe Hands — самая надёжная библиотека для рук -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const fpsEl = document.getElementById('fps');
+
+let cubeAngle = 0;
+let frameCount = 0, lastFpsTime = 0, fps = 0;
+let currentFacingMode = 'user';
+let mpCamera = null;
+
+// ─── Skeleton connections ───────────────────
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[0,17],[17,18],[18,19],[19,20],
+];
+
+// ─── 3D Cube ────────────────────────────────
+const CUBE_V = [
+  [-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
+  [-1,-1, 1],[1,-1, 1],[1,1, 1],[-1,1, 1],
+];
+const CUBE_E = [
+  [0,1],[1,2],[2,3],[3,0],
+  [4,5],[5,6],[6,7],[7,4],
+  [0,4],[1,5],[2,6],[3,7],
+];
+
+// ─── Setup MediaPipe Hands ──────────────────
+const hands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.7,
+  minTrackingConfidence: 0.6,
+});
+
+hands.onResults(onResults);
+
+// ─── Start camera ────────────────────────────
+async function startCamera(facingMode) {
+  currentFacingMode = facingMode;
+
+  if (mpCamera) {
+    mpCamera.stop();
+    mpCamera = null;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } }
+    });
+    video.srcObject = stream;
+    await new Promise(r => { video.onloadedmetadata = r; });
+    video.play();
+
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+
+    mpCamera = new Camera(video, {
+      onFrame: async () => {
+        await hands.send({ image: video });
+      },
+      width: canvas.width,
+      height: canvas.height,
+    });
+    mpCamera.start();
+    statusEl.style.display = 'none';
+
+  } catch(e) {
+    statusEl.innerHTML = '❌ НЕТ ДОСТУПА К КАМЕРЕ<br><small style="color:#888">Нужен HTTPS</small>';
+  }
+}
+
+function switchCam(fm) { startCamera(fm); }
+
+// ─── Draw results ────────────────────────────
+function onResults(results) {
+  // FPS
+  frameCount++;
+  const now = performance.now();
+  if (now - lastFpsTime >= 1000) {
+    fps = frameCount; frameCount = 0; lastFpsTime = now;
+    fpsEl.textContent = `FPS: ${fps}`;
+  }
+
+  // Sync canvas size
+  if (canvas.width !== video.videoWidth && video.videoWidth > 0) {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  cubeAngle += 0.03;
+
+  if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) return;
+
+  results.multiHandLandmarks.forEach((landmarks, idx) => {
+    const handedness = results.multiHandedness[idx]?.label || 'Right';
+    // White for left hand (mirrored), pink for right
+    const color = handedness === 'Left' ? '#ff69b4' : '#ffffff';
+
+    // Convert normalized to pixel coords
+    const kps = landmarks.map(lm => ({
+      x: lm.x * canvas.width,
+      y: lm.y * canvas.height,
+      z: lm.z,
+    }));
+
+    drawSkeleton(kps, color);
+    drawLabel(kps, handedness === 'Left' ? 'R' : 'L', color);
+
+    // Cube on index fingertip (landmark 8) for first hand
+    if (idx === 0) {
+      const tip = kps[8];
+      const wrist = kps[0];
+      const handSize = Math.hypot(tip.x - wrist.x, tip.y - wrist.y) * 0.45;
+      drawCube(tip.x, tip.y, Math.max(20, handSize), cubeAngle);
+    }
+  });
+}
+
+function drawSkeleton(kps, color) {
+  // Bones
+  CONNECTIONS.forEach(([a, b]) => {
+    ctx.beginPath();
+    ctx.moveTo(kps[a].x, kps[a].y);
+    ctx.lineTo(kps[b].x, kps[b].y);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.5;
+    ctx.globalAlpha = 0.95;
+    ctx.stroke();
+  });
+
+  // Joints
+  kps.forEach((kp, i) => {
+    const isTip = [4,8,12,16,20].includes(i);
+    const r = isTip ? 6 : (i === 0 ? 7 : 4);
+
+    ctx.beginPath();
+    ctx.arc(kp.x, kp.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 1;
+    ctx.fill();
+
+    if (isTip) {
+      ctx.beginPath();
+      ctx.arc(kp.x, kp.y, r + 4, 0, Math.PI * 2);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.globalAlpha = 0.4;
+      ctx.stroke();
+    }
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawLabel(kps, label, color) {
+  const wrist = kps[0];
+  ctx.font = 'bold 20px Courier New';
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 10;
+  ctx.fillText(label, wrist.x, wrist.y + 28);
+  ctx.shadowBlur = 0;
+}
+
+function drawCube(cx, cy, size, angle) {
+  const cosY = Math.cos(angle), sinY = Math.sin(angle);
+  const cosX = Math.cos(angle * 0.6), sinX = Math.sin(angle * 0.6);
+
+  function project(v) {
+    // Rotate Y
+    let x = v[0] * cosY - v[2] * sinY;
+    let z = v[0] * sinY + v[2] * cosY;
+    let y = v[1];
+    // Rotate X
+    let y2 = y * cosX - z * sinX;
+    let z2 = y * sinX + z * cosX;
+    const fov = 4;
+    const s = fov / (fov + z2 * 0.3);
+    return { x: cx + x * size * s, y: cy + y2 * size * s, z: z2 };
+  }
+
+  const proj = CUBE_V.map(project);
+
+  // Draw faces (filled, semi-transparent, depth sorted)
+  const faces = [
+    [0,1,2,3], [4,5,6,7],
+    [0,1,5,4], [2,3,7,6],
+    [1,2,6,5], [0,3,7,4],
+  ];
+
+  // Sort faces by avg Z
+  const sorted = faces.map(f => ({
+    f,
+    z: f.reduce((s,i) => s + proj[i].z, 0) / 4
+  })).sort((a,b) => b.z - a.z);
+
+  sorted.forEach(({ f }) => {
+    ctx.beginPath();
+    ctx.moveTo(proj[f[0]].x, proj[f[0]].y);
+    for (let i = 1; i < f.length; i++) ctx.lineTo(proj[f[i]].x, proj[f[i]].y);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(0, 255, 0, 0.07)';
+    ctx.fill();
+  });
+
+  // Draw edges
+  CUBE_E.forEach(([a, b]) => {
+    const pa = proj[a], pb = proj[b];
+    const depth = (pa.z + pb.z) / 2;
+    const bright = Math.min(255, Math.max(150, 200 + depth * 20));
+    ctx.beginPath();
+    ctx.moveTo(pa.x, pa.y);
+    ctx.lineTo(pb.x, pb.y);
+    ctx.strokeStyle = `rgb(0, ${bright}, 0)`;
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = '#0f0';
+    ctx.shadowBlur = 12;
+    ctx.stroke();
+  });
+
+  // Vertices
+  proj.forEach(p => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#00ff00';
+    ctx.shadowColor = '#0f0';
+    ctx.shadowBlur = 15;
+    ctx.fill();
+  });
+
+  ctx.shadowBlur = 0;
+}
+
+// ─── Init ────────────────────────────────────
+startCamera('user');
+</script>
+</body>
+</html>
